@@ -11,12 +11,19 @@ tracker is updated, so it always shows who got what and when.
 Install once: ./setup.sh (see README.md). Then run with .venv/bin/python.
 
 campaign.csv needs the columns: to, name, subject, body (extra columns are kept in the tracker).
+With --check-names, the name Outlook's directory shows for each address must match the
+name in the CSV, or that person is skipped (catches misread addresses). The body may use
+{first_name}, which is filled from the directory name, so handwriting typos never reach
+the greeting.
 State lives next to the CSV: <campaign>.xlsx (tracker). The Outlook login is kept in
 .outlook-profile/ next to this script, so you sign in once.
 """
 import argparse
 import csv
+import difflib
 import random
+import re
+import unicodedata
 import sys
 import time
 from datetime import datetime
@@ -40,6 +47,26 @@ DISCARD = 'button[aria-label="Verwerfen"], button[aria-label="Discard"]'
 
 TRACKER_COLS = ["Name", "Email", "Subject", "Status", "Sent at", "Note", "Replied?", "Applied?", "Notes"]
 SENT, SKIPPED, PENDING = "Sent", "Skipped", "Not sent"
+
+
+def _tokens(name):
+    name = unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode().lower()
+    return [t for t in re.split(r"[^a-z]+", name) if len(t) > 1]
+
+
+def names_match(expected, directory):
+    """True if any part of the expected name closely matches a part of the directory name."""
+    return any(difflib.SequenceMatcher(None, a, b).ratio() >= 0.8
+               for a in _tokens(expected) for b in _tokens(directory))
+
+
+def greeting_name(expected, directory):
+    """First name for the greeting: the directory's, unless it has broken characters."""
+    first = (directory or "").split()[0] if directory else ""
+    if first and "\ufffd" not in first and "\u00bf" not in first:
+        return first
+    listed = (expected or "").split()[0] if expected else ""
+    return listed if listed and names_match(listed, directory) else ""
 
 
 class Skip(Exception):
@@ -104,7 +131,10 @@ def mark(path, rows, state, email, status, note=""):
 def open_outlook(p):
     ctx = p.chromium.launch_persistent_context(str(PROFILE), headless=False, viewport={"width": 1400, "height": 900})
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
-    page.goto(OUTLOOK)
+    try:
+        page.goto(OUTLOOK, wait_until="domcontentloaded", timeout=60000)
+    except Exception:
+        pass  # Outlook keeps loading in the background; the loop below waits for it
     print("Waiting for Outlook (sign in in the window if asked)...", flush=True)
     new_btn = page.locator(NEW_MAIL).first
     for _ in range(200):  # about 10 minutes to sign in
@@ -113,8 +143,10 @@ def open_outlook(p):
             time.sleep(3)
             return ctx, page
         except Exception:
+            if _ % 20 == 0:
+                print(f"  still waiting, page: {page.url[:80]}", flush=True)
             if not any(h in page.url for h in ("microsoft", "office", "outlook", "live.com")):
-                page.goto(OUTLOOK)  # wandered off the sign-in page
+                page.goto(OUTLOOK, wait_until="domcontentloaded")  # wandered off the sign-in page
     sys.exit("Outlook did not load; sign-in not finished.")
 
 
@@ -124,7 +156,8 @@ def discard(page):
     page.locator(BODY).first.wait_for(state="detached", timeout=10000)
 
 
-def compose(page, to, subject, body):
+def compose(page, to, subject, body, expect_name=None):
+    """Writes and sends one email. With expect_name, the directory name must match it."""
     page.locator(NEW_MAIL).first.click()
     to_box = page.locator(TO).first
     to_box.wait_for(timeout=20000)
@@ -138,6 +171,21 @@ def compose(page, to, subject, body):
     if len(labels) != 1 or any(w in labels[0] for w in ("Ungültig", "Invalid")):
         discard(page)
         raise Skip(f"address not valid ({labels})")
+    for _ in range(20):  # the pill shows the bare address until the directory lookup returns
+        directory = pill.first.inner_text().replace("\u200b", "").strip()
+        if directory and "@" not in directory:
+            break
+        time.sleep(0.5)
+    if expect_name is not None:
+        if not directory or "@" in directory:
+            discard(page)
+            raise Skip("Outlook shows no name for this address, could not verify it")
+        if not names_match(expect_name, directory):
+            discard(page)
+            raise Skip(f"directory name '{directory}' does not match '{expect_name}'")
+    if "{first_name}" in body:
+        first = greeting_name(expect_name or "", directory)
+        body = body.replace("Hi {first_name},", f"Hi {first}," if first else "Hi,").replace("{first_name}", first)
 
     page.locator(SUBJECT).first.fill(subject)
     page.locator(BODY).first.click()
@@ -162,6 +210,7 @@ def compose(page, to, subject, body):
         raise Skip("Outlook could not confirm the address")
     page.keyboard.press("Meta+Enter")
     page.locator(BODY).first.wait_for(state="detached", timeout=20000)
+    return directory
 
 
 # Commands
@@ -174,6 +223,8 @@ def main():
     ap.add_argument("--gap", type=float, nargs=2, default=(20, 40), metavar=("MIN", "MAX"),
                     help="seconds to wait between emails (default 20 40)")
     ap.add_argument("--limit", type=int, help="send at most this many in this run")
+    ap.add_argument("--check-names", action="store_true",
+                    help="skip anyone whose directory name does not match the CSV name")
     args = ap.parse_args()
 
     rows = load_rows(args.csv)
@@ -191,15 +242,16 @@ def main():
         ctx, page = open_outlook(p)
         if args.command == "test":
             r = rows[0]
-            compose(page, args.me, "[TEST] " + r["subject"], r["body"])
-            print(f"Test sent to {args.me} (text for {r['name']})")
+            directory = compose(page, args.me, "[TEST] " + r["subject"], r["body"])
+            print(f"Test sent to {args.me} (text for {r['name']}; directory shows '{directory}')")
         else:
             write_tracker(path, rows, state)
             todo = [r for r in rows if state.get(r["to"], {}).get("Status") not in (SENT, SKIPPED)][: args.limit]
             print(f"{len(todo)} to send, tracker: {path.name}", flush=True)
             for n, r in enumerate(todo, 1):
                 try:
-                    compose(page, r["to"], r["subject"], r["body"])
+                    directory = compose(page, r["to"], r["subject"], r["body"],
+                                        expect_name=r["name"] if args.check_names else None)
                 except Skip as e:
                     mark(path, rows, state, r["to"], SKIPPED, str(e))
                     print(f"SKIPPED {r['name']} <{r['to']}>: {e}", flush=True)
@@ -208,7 +260,7 @@ def main():
                     page.screenshot(path=str(path.with_suffix(".error.png")))
                     print(f"STOPPED at {r['name']} <{r['to']}>: {e}", flush=True)
                     break
-                mark(path, rows, state, r["to"], SENT)
+                mark(path, rows, state, r["to"], SENT, f"Outlook: {directory}")
                 print(f"{datetime.now():%H:%M:%S} {n}/{len(todo)} sent to {r['name']}", flush=True)
                 if n < len(todo):
                     time.sleep(random.uniform(*args.gap))
