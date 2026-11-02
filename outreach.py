@@ -11,6 +11,7 @@ tracker is updated, so it always shows who got what and when.
 Install once: ./setup.sh (see README.md). Then run with .venv/bin/python.
 
 campaign.csv needs the columns: to, name, subject, body (extra columns are kept in the tracker).
+An optional cc column adds people in Cc, several separated by ";" (e.g. the team leads on every email).
 With --check-names, the name Outlook's directory shows for each address must match the
 name in the CSV, or that person is skipped (catches misread addresses). The body may use
 {first_name}, which is filled from the directory name, so handwriting typos never reach
@@ -40,6 +41,8 @@ OUTLOOK = "https://outlook.office.com/mail/"
 # Outlook labels in German and English.
 NEW_MAIL = 'button[aria-label="Neue E-Mail"], button[aria-label="New mail"]'
 TO = 'div[aria-label="An"], div[aria-label="To"]'
+CC = 'div[aria-label="Cc"]'
+CC_TOGGLE = re.compile(r"^(Cc|Show Cc|Add Cc|Cc anzeigen|Cc hinzufügen)$")
 SUBJECT = 'input[aria-label="Thema"], input[aria-label="Subject"], input[aria-label="Add a subject"]'
 BODY = 'div[aria-label="Nachrichtentext"], div[aria-label="Message body"]'
 SEND = 'button[aria-label="Senden"], button[aria-label="Send"]'
@@ -156,7 +159,35 @@ def discard(page):
     page.locator(BODY).first.wait_for(state="detached", timeout=10000)
 
 
-def compose(page, to, subject, body, expect_name=None):
+def split_cc(value):
+    return [a.strip() for a in re.split(r"[;,]", value or "") if a.strip()]
+
+
+def add_cc(page, cc):
+    """Types every Cc address and checks Outlook turned each one into a valid recipient."""
+    cc_box = page.locator(CC).first
+    try:
+        cc_box.wait_for(timeout=2000)
+    except Exception:
+        page.get_by_role("button", name=CC_TOGGLE).first.click()  # Cc line is collapsed
+        cc_box.wait_for(timeout=10000)
+    cc_box.click()
+    for addr in cc:
+        page.keyboard.type(addr, delay=15)
+        time.sleep(0.5)
+        page.keyboard.type(";")
+        time.sleep(0.5)
+    pills = cc_box.locator("._Entity")
+    for _ in range(20):
+        if pills.count() >= len(cc):
+            break
+        time.sleep(0.5)
+    labels = pills.evaluate_all("els => els.map(e => e.getAttribute('aria-label') || '')")
+    if len(labels) != len(cc) or any(w in l for l in labels for w in ("Ungültig", "Invalid")):
+        raise RuntimeError(f"Cc not accepted: wanted {cc}, Outlook shows {labels}")
+
+
+def compose(page, to, subject, body, expect_name=None, cc=()):
     """Writes and sends one email. With expect_name, the directory name must match it."""
     page.locator(NEW_MAIL).first.click()
     to_box = page.locator(TO).first
@@ -186,6 +217,8 @@ def compose(page, to, subject, body, expect_name=None):
     if "{first_name}" in body:
         first = greeting_name(expect_name or "", directory)
         body = body.replace("Hi {first_name},", f"Hi {first}," if first else "Hi,").replace("{first_name}", first)
+    if cc:
+        add_cc(page, list(cc))
 
     page.locator(SUBJECT).first.fill(subject)
     page.locator(BODY).first.click()
@@ -242,8 +275,12 @@ def main():
         ctx, page = open_outlook(p)
         if args.command == "test":
             r = rows[0]
-            directory = compose(page, args.me, "[TEST] " + r["subject"], r["body"])
+            cc = split_cc(r.get("cc"))
+            # The test goes only to you: your own address stands in for every Cc, so the Cc line is exercised.
+            directory = compose(page, args.me, "[TEST] " + r["subject"], r["body"], cc=[args.me] if cc else ())
             print(f"Test sent to {args.me} (text for {r['name']}; directory shows '{directory}')")
+            if cc:
+                print(f"Real emails will Cc: {'; '.join(cc)}")
         else:
             write_tracker(path, rows, state)
             todo = [r for r in rows if state.get(r["to"], {}).get("Status") not in (SENT, SKIPPED)][: args.limit]
@@ -251,7 +288,8 @@ def main():
             for n, r in enumerate(todo, 1):
                 try:
                     directory = compose(page, r["to"], r["subject"], r["body"],
-                                        expect_name=r["name"] if args.check_names else None)
+                                        expect_name=r["name"] if args.check_names else None,
+                                        cc=split_cc(r.get("cc")))
                 except Skip as e:
                     mark(path, rows, state, r["to"], SKIPPED, str(e))
                     print(f"SKIPPED {r['name']} <{r['to']}>: {e}", flush=True)

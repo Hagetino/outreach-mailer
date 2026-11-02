@@ -18,7 +18,7 @@ cd outreach-mailer
 
 ## Use
 
-1. **Write the campaign** as a CSV with the columns `to, name, subject, body` (see `examples/campaign.csv`). One row per person; the body is the full email text, line breaks included. Extra columns are ignored. Generate it however you like: by hand, from a sign-up sheet, with Claude.
+1. **Write the campaign** as a CSV with the columns `to, name, subject, body` (see `examples/campaign.csv`). An optional `cc` column puts people in Cc on that email, several separated by `;`. One row per person; the body is the full email text, line breaks included. Extra columns are ignored. Generate it however you like: by hand, from a sign-up sheet, with Claude.
 
 2. **Send yourself a test** with the first row's text:
 
