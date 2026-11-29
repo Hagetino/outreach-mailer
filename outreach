@@ -1,0 +1,8 @@
+#!/bin/sh
+# Runs outreach.py with the private Python environment that setup.sh created.
+DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ ! -x "$DIR/.venv/bin/python" ]; then
+  echo "Run ./setup.sh first (one time)."
+  exit 1
+fi
+exec "$DIR/.venv/bin/python" -u "$DIR/outreach.py" "$@"

@@ -1,0 +1,12 @@
+Subject: {{company}} x our AI club
+
+Hi {{first_name}},
+
+I'm {{my_name}} from the AI club at our university. We run hands-on AI workshops and a hackathon for students from business, economics and law.
+
+I think {{company}} would be a great fit as a partner for our next event, and I'd love to tell you more in a short call.
+
+Would 15 minutes next week work for you?
+
+Best,
+{{my_name}}
