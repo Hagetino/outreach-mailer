@@ -1,10 +1,14 @@
-# Recipient data and campaign state never go to git
+# Contact lists and campaign state never go to git
 *.csv
 !examples/*.csv
 *.xlsx
 *.log
 *.png
-# Outlook login (cookies) and the Python environment
+campaigns/
+# Sign-ins: Outlook cookies, CRM session and settings
 .outlook-profile/
+.crm-session.json
+crm.env
+# Python
 .venv/
 __pycache__/
